@@ -7,7 +7,7 @@
 #
 # Base images are pinned by digest (CTR-1); Dependabot (docker, /) proposes
 # updates. The build tools are pinned by hash (.github/docs-requirements.txt).
-FROM python:3.11-slim@sha256:e41613d42d4891e4930f79523f93f81bbc7632584ec65e36ab055f41a800b41e AS build
+FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS build
 WORKDIR /src
 COPY .github/docs-requirements.txt ./docs-requirements.txt
 RUN pip install --no-cache-dir --require-hashes --no-deps -r docs-requirements.txt
@@ -18,7 +18,7 @@ COPY docs-nginx/remembra-headers.conf scripts/docs_csp.py ./
 RUN mkdocs build --strict --site-dir /out \
     && python docs_csp.py /out remembra-headers.conf
 
-FROM nginx:1.30-alpine@sha256:985220252f3863977e468f611ef118ebd01421289dd86ee1ae99cb068c3bce2b
+FROM nginx:1.31-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
 COPY docs-nginx/nginx.conf /etc/nginx/nginx.conf
 COPY --from=build /src/remembra-headers.conf /etc/nginx/remembra-headers.conf
 # Root-owned and read-only to the nginx user that serves it.
