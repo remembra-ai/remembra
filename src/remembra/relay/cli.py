@@ -105,6 +105,7 @@ from remembra.relay.handoff import (
     CREW_FOOTER,
     CREW_FOOTER_UNJOINED,
     CREW_FOOTER_UNKNOWN,
+    PRE_COMPACT_REASON,
     build_sections,
     crew_footer_off,
     is_crew_footer,
@@ -1238,7 +1239,10 @@ def cmd_brief(args: argparse.Namespace) -> int:
             "started_ts": time.time(),
             "cwd": str(ctx.cwd),
         }
-        if session_id and ctx.agent and ctx.repo.is_git:
+        # No commit yet, or no repository yet: "head" None then means "nothing", not "not read in time".
+        if ctx.repo.git_repo is False or (ctx.repo.is_git and not ctx.repo.head_commit and not ctx.repo.head_unknown):
+            start["empty_repo"] = True
+        if session_id and ctx.agent and (ctx.repo.is_git or start.get("empty_repo")):
             save_session_state(ctx.home, ctx.agent, session_id, start)
         elif not session_id and not os.environ.get("REMEMBRA_SESSION_ID"):
             # No session id (AGENTS.md / manual use): start a fresh ad-hoc session here.
@@ -1371,6 +1375,7 @@ def build_close_payload(ctx: Context, args: argparse.Namespace) -> dict[str, Any
         info=ctx.repo,
         started_at=float(started_ts) if isinstance(started_ts, int | float) else None,
         grace=git_grace,
+        started_empty=state.get("empty_repo") is True,
     )
     facts = factlib.merge_facts(git_facts, transcript, ctx.repo.toplevel)
     if ctx.repo.is_git:
@@ -1385,6 +1390,9 @@ def build_close_payload(ctx: Context, args: argparse.Namespace) -> dict[str, Any
         facts["next_step"] = args.next
     for todo in args.todo or []:
         facts.setdefault("todos_open", []).append(todo)
+    # A checkpoint and a save before compaction are taken inside a turn by design: the session goes on.
+    if not getattr(args, "checkpoint", False) and not str(ctx.hook_fields.get("reason") or "").startswith(PRE_COMPACT_REASON):
+        factlib.note_stopped_mid_task(facts, transcript)
 
     project = ctx.project_params()
     # When the session ended: a close sent later from the outbox keeps this time,

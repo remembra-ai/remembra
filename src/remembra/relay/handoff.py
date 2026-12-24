@@ -1381,7 +1381,7 @@ def render_last_session(
         next_part = f"next (derived from the recorded facts): {item(nxt, 160)}"
     parts = [
         f"{done_label}: " + ("; ".join(item(x, 90) for x in _brief_done(done, relay.get("done_declared"))) or "nothing recorded"),
-        "NOT done: " + ("; ".join(item(x, 90) for x in not_done[:4]) or "nothing open"),
+        "NOT done: " + ("; ".join(item(x, 90) for x in not_done[:4]) or "nothing recorded as open"),
         "failing: " + ("; ".join(item(x, 90) for x in failing[:3]) or "none"),
         next_part,
     ]
@@ -1667,6 +1667,10 @@ def render_brief(brief: dict[str, Any], now: datetime | None = None, max_chars: 
     recent_lines = [_recent_line(mem, now, allowed) for mem in brief.get("recent") or []]
 
     tail = [f"Note: {clip(w, 300)}" for w in (brief.get("warnings") or [])[:4]]
+    tail.append(
+        "If the user asks for more than one thing, put each part on your task list before you start: "
+        "whatever is not finished there goes into the handoff if you are stopped."
+    )
     tail.append(
         "Before you finish: run `remembra-relay close` or call close_session so the next agent can pick up"
         ' (a run that changed nothing: close_session(end_reason="no_change"), nothing is stored).'

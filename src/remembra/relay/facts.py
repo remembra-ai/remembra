@@ -412,6 +412,16 @@ def _own_commits_since(git: Git, start_head: str, started_at: float | None) -> l
     return list(dict.fromkeys(shas))
 
 
+def _repo_began_since(git: Git, started_at: float) -> bool:
+    """True when this checkout's history began after ``started_at``: its first reflog entry is the initial commit."""
+    out = git.run("reflog", "show", "--date=unix", "--format=%gd%x1f%gs", "HEAD", "--", grace=True)
+    if not out or not out.strip():
+        return False
+    selector, _, subject = out.strip().splitlines()[-1].partition("\x1f")
+    stamp = re.search(r"@\{(\d+)\}", selector)
+    return stamp is not None and int(stamp.group(1)) >= int(started_at) and subject.startswith("commit (initial)")
+
+
 def _no_walk(shas_oldest_first: list[str]) -> list[str]:
     """``git log`` args listing exactly these commits, newest first (the order ``git log`` normally prints)."""
     return ["--no-walk=unsorted", *reversed(shas_oldest_first)]
@@ -424,6 +434,7 @@ def _session_range(
     session_commits: list[str] | None,
     hours: float,
     started_at: float | None = None,
+    started_empty: bool = False,
 ) -> tuple[list[str], str]:
     """``git log`` args for "this session's commits" and how they were chosen.
 
@@ -432,6 +443,10 @@ def _session_range(
     merged teammate commit is not this session's work); then the commits the
     agent's own transcript shows it creating. With a transcript but no commit
     evidence, the agent committed nothing.
+
+    ``started_empty``: the session began before the repository had a commit, so there was no
+    HEAD to record. When its history did begin since then, the reflog answers the same way (a
+    ``git commit -q`` prints nothing the transcript could show).
 
     With no session start and no transcript, the answer is a window of the last
     ``hours``, never the whole branch: on a branch other than the default one,
@@ -452,6 +467,11 @@ def _session_range(
             return (_no_walk(reachable), "transcript-commits") if reachable else ([], "transcript-no-commits")
         if git.run("merge-base", "--is-ancestor", start_head, "HEAD", grace=True) is not None:
             return [f"{start_head}..HEAD"], "session-start-range"
+    elif started_empty and started_at is not None and info.head_commit and _repo_began_since(git, started_at):
+        first = _own_commits_since(git, "", started_at)
+        reachable = _reachable(git, first[-MAX_COMMITS:]) if first else []
+        if reachable:
+            return _no_walk(reachable), "session-reflog"
     if session_commits is not None:
         reachable = _reachable(git, session_commits[-MAX_COMMITS:])
         return (_no_walk(reachable), "transcript-commits") if reachable else ([], "transcript-no-commits")
@@ -506,6 +526,7 @@ def git_facts(
     info: RepoInfo | None = None,
     started_at: float | None = None,
     grace: float = GIT_GRACE_SECONDS,
+    started_empty: bool = False,
 ) -> dict[str, Any]:
     """Branch, head, this session's commits + files, push state, uncommitted files, diff stat.
 
@@ -569,7 +590,7 @@ def git_facts(
     files: list[str] = []
     timeouts_before = git.timeouts
     if info.head_commit:
-        range_args, how = _session_range(git, info, start_head, session_commits, hours, started_at)
+        range_args, how = _session_range(git, info, start_head, session_commits, hours, started_at, started_empty)
     else:
         range_args, how = [], ("unknown" if info.head_unknown else "empty-repo")
     if git.timeouts > timeouts_before or info.head_unknown:
@@ -668,6 +689,8 @@ class TranscriptFacts:
     agent_handoff: bool = False
     # Tool calls counted in ``tool_calls`` that came after the last such handoff (work it does not cover).
     calls_after_handoff: int = 0
+    # The last turn did not end by itself: the user interrupted it, or the record stops inside it.
+    stopped_mid_task: bool = False
 
 
 def _result_text(content: Any) -> str:
@@ -833,6 +856,7 @@ _REMEMBRA_READS = frozenset(
 _MCP_TOOL_RE = re.compile(r"^mcp__(?P<server>.+?)__(?P<tool>[^_].*)$")
 _TOOL_NAME_UNSAFE_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
 _LEADING_REMINDER_RE = re.compile(r"^\s*<system-reminder>.*?</system-reminder>\s*", re.DOTALL)
+_INTERRUPTED_PREFIX = "[Request interrupted"
 # User-role records that are not something the user asked: command output, slash-command wrappers,
 # background-task notices, an interrupt marker.
 _NOT_A_PROMPT_PREFIXES = (
@@ -841,7 +865,7 @@ _NOT_A_PROMPT_PREFIXES = (
     "<command-message>",
     "<task-notification",
     "<user-prompt-submit-hook>",
-    "[Request interrupted",
+    _INTERRUPTED_PREFIX,
 )
 _SCHEDULED_PREFIX = "<scheduled-task"
 
@@ -887,10 +911,10 @@ def _prompt_text(content: Any) -> str | None:
     return "\n".join(parts) if parts else None
 
 
-def _count_prompt(facts: TranscriptFacts, text: str | None) -> None:
-    """Count ``text`` as a prompt when it is something the user asked; note a scheduled task's first prompt."""
+def _count_prompt(facts: TranscriptFacts, text: str | None) -> bool:
+    """Count ``text`` as a prompt when it is something the user asked (True); note a scheduled task's first prompt."""
     if text is None:
-        return
+        return False
     while True:
         stripped = _LEADING_REMINDER_RE.sub("", text, count=1)
         if stripped == text:
@@ -898,10 +922,11 @@ def _count_prompt(facts: TranscriptFacts, text: str | None) -> None:
         text = stripped
     text = text.strip()
     if not text or text.startswith(_NOT_A_PROMPT_PREFIXES):
-        return
+        return False
     if facts.prompts == 0 and text.startswith(_SCHEDULED_PREFIX):
         facts.automated = True
     facts.prompts += 1
+    return True
 
 
 def _count_tool(facts: TranscriptFacts, name: str) -> None:
@@ -932,6 +957,44 @@ def _stamp(facts: TranscriptFacts, value: Any) -> None:
             facts.ended_at = when
     except TypeError:  # one stamp with a zone, one without: keep the first one read
         pass
+
+
+def _claude_turn_open(entry_type: Any, content: Any, stop_reason: Any, is_prompt: bool, was_open: bool) -> bool:
+    """Whether the agent still had work to do after this record of a Claude Code transcript.
+
+    A prompt, a tool call, a tool result and the user's interrupt leave the turn open; the agent's
+    own ``end_turn`` closes it. Anything else (a slash command, a notice, a partial message) does
+    not say, and changes nothing.
+    """
+    blocks = {b.get("type") for b in content if isinstance(b, dict)} if isinstance(content, list) else set()
+    if entry_type == "assistant":
+        if "tool_use" in blocks:
+            return True
+        return False if stop_reason in ("end_turn", "stop_sequence") else was_open
+    if entry_type == "user":
+        text = _prompt_text(content)
+        if is_prompt or "tool_result" in blocks or (text or "").lstrip().startswith(_INTERRUPTED_PREFIX):
+            return True
+    return was_open
+
+
+# Shown as an open item of a session that was stopped inside a turn. It names no request: a prompt is never sent.
+STOPPED_MID_TASK = "stopped mid-task before a handoff: unfinished work is unknown, ask the user"
+
+
+def note_stopped_mid_task(facts: dict[str, Any], transcript: TranscriptFacts | None) -> None:
+    """Say in ``facts`` that the session was cut off, so its handoff does not read as finished.
+
+    Without this, a session stopped before its agent wrote a task list or a handoff reported
+    nothing open. Left alone: a session whose agent stored its own handoff and did nothing after
+    it, a scheduled run, and a close that records nothing else (it stays empty, and is not sent).
+    """
+    if transcript is None or not transcript.stopped_mid_task or transcript.automated:
+        return
+    if transcript.agent_handoff and transcript.calls_after_handoff == 0:
+        return
+    if sections_have_substance(build_sections(facts)):
+        facts["todos_open"] = [*(facts.get("todos_open") or []), STOPPED_MID_TASK]
 
 
 def activity_note(transcript: TranscriptFacts | None) -> str | None:
@@ -1017,6 +1080,7 @@ def parse_claude_transcript(path: Path, deadline: Deadline | None = None, root: 
             and '"tool_result"' not in line
             and '"type":"user"' not in line
             and '"type": "user"' not in line
+            and '"stop_reason"' not in line
             and (facts.started_at is not None or '"timestamp"' not in line)
         ):
             continue
@@ -1032,7 +1096,12 @@ def parse_claude_transcript(path: Path, deadline: Deadline | None = None, root: 
         content = (entry.get("message") or {}).get("content") if isinstance(entry.get("message"), dict) else None
         own_line = not entry.get("isSidechain") and not entry.get("isMeta")
         if entry.get("type") == "user" and own_line:
-            _count_prompt(facts, _prompt_text(content))
+            is_prompt = _count_prompt(facts, _prompt_text(content))
+        else:
+            is_prompt = False
+        if own_line:
+            stop_reason = entry["message"].get("stop_reason") if isinstance(entry.get("message"), dict) else None
+            facts.stopped_mid_task = _claude_turn_open(entry.get("type"), content, stop_reason, is_prompt, facts.stopped_mid_task)
         if not isinstance(content, list):
             continue
         for block in content:
@@ -1253,6 +1322,9 @@ def parse_codex_rollout(path: Path, deadline: Deadline | None = None, root: str 
             if ptype == "task_started":
                 limit = None
                 turns += 1
+                facts.stopped_mid_task = False
+            elif ptype == "turn_aborted":  # the user interrupted it (a turn that replaces it starts after this)
+                facts.stopped_mid_task = True
             elif ptype == "task_complete" and isinstance(payload.get("error"), dict):
                 limit = _codex_error(payload)  # this turn's outcome (a different error clears it)
             elif ptype == "error":
