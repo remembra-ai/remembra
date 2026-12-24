@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Final
 
@@ -1305,11 +1305,7 @@ async def archive_zone(ops: CrewOps, zone: Mapping[str, Any], principal: Princip
             return {"applied": True, "zone": zone_detail(row), "released_claims": []}
         if row["source"] == "repo":
             repo = await _repo_policy(tx.conn, crew_id)
-            kept = tuple(
-                z if z.parent != row["slug"] else P.ZoneDef(**{**z.__dict__, "parent": None})
-                for z in repo.zones
-                if z.slug != row["slug"]
-            )
+            kept = tuple(z if z.parent != row["slug"] else replace(z, parent=None) for z in repo.zones if z.slug != row["slug"])
             edited = P.Policy(kept, repo.commons, repo.ignore, repo.enforcement)
             return {"applied": False, "export_patch": P.export_patch(repo, edited), "yaml": P.export_yaml(edited)}
         _require_privileged(principal, "Removing a zone loosens protection and needs a dashboard login.")
