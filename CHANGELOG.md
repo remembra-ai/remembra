@@ -5,6 +5,20 @@ All notable changes to Remembra will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- A session stopped in the middle of its work no longer hands off as if nothing were open. When the user
+  interrupts the last turn (Claude Code, Codex) or the record stops inside it (Claude Code) and the agent
+  stored no handoff of its own, the handoff lists "stopped mid-task before a handoff: unfinished work is
+  unknown". The request itself is still never sent. Checkpoints and saves before compaction are unchanged.
+- The first commit of a repository that was empty (or did not exist) when the session started is counted
+  even when `git commit -q` printed nothing. The handoff used to say "nothing committed".
+
+### Changed
+- The brief asks the agent to put each part of a request on its task list before it starts, and says
+  "nothing recorded as open" instead of "nothing open".
+
 ## [0.17.8] - 2026-11-11
 
 ### Fixed
