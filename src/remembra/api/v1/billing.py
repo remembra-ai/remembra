@@ -665,8 +665,8 @@ async def _owned_portal_url(billing: Any, user_id: str, verified_email: str, cus
         return None
     for subscription in await billing.list_billable_subscriptions(found):
         if str((subscription.get("custom_data") or {}).get("remembra_user_id") or "") == user_id:
-            url = await billing.create_portal_session(found)
-            return url
+            owned_url: str = await billing.create_portal_session(found)
+            return owned_url
     log.info("paddle_portal_email_customer_not_this_account", user_id=user_id)
     return None
 

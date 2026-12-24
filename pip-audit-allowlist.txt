@@ -6,5 +6,5 @@
 # e.g.
 #   PYSEC-2026-0000  # only reachable through <feature>, which is off (reviewed 2026-09-26)
 #
-# Remove an entry as soon as a fixed release is in uv.lock. Empty is the goal:
-# on 2026-09-26 the refreshed lock has no known advisory, so nothing is listed.
+# Remove an entry as soon as a fixed release is in uv.lock. Empty is the goal.
+CVE-2026-137940  # Pillow 13.0.0, no fixed release yet; the flaw is in ImageMath, which src/ never uses (reviewed 2026-12-24)

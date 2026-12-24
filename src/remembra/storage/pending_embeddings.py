@@ -385,8 +385,9 @@ class PendingEmbeddingWorker:
     def start(self, registry: Any) -> asyncio.Task[Any]:
         """Start the loop as a tracked background task."""
         self._stop = asyncio.Event()
-        self._task = registry.spawn(self.run_forever(), name="pending-embedding-worker", loop_task=True)
-        return self._task
+        task: asyncio.Task[Any] = registry.spawn(self.run_forever(), name="pending-embedding-worker", loop_task=True)
+        self._task = task
+        return task
 
     async def stop(self) -> None:
         self._stop.set()
