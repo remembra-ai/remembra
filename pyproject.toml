@@ -282,6 +282,12 @@ audit = [
 # only; they are not published as requirements of the package.
 # ---------------------------------------------------------------------------
 [tool.uv]
+# CrewAI and pip-audit need different versions of tomli and tomli-w, so the lock
+# resolves them apart. They cannot be installed into one environment.
+conflicts = [
+    [{ extra = "crewai" }, { group = "audit" }],
+    [{ extra = "all" }, { group = "audit" }],
+]
 constraint-dependencies = [
     "idna>=3.15",  # PYSEC-2026-215
     "urllib3>=2.7.0",  # PYSEC-2026-141, PYSEC-2026-142
