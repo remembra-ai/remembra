@@ -133,10 +133,13 @@ rerank = [
 
 # OpenTelemetry tracing (optional, for production observability)
 tracing = [
-    "opentelemetry-api>=1.20.0",
-    "opentelemetry-sdk>=1.20.0",
-    "opentelemetry-exporter-otlp>=1.20.0",
-    "opentelemetry-instrumentation-fastapi>=0.40b0",
+    # Released as one set; keep the floors in step. Older instrumentation reads
+    # `.path` on FastAPI's included routers and fails every /api/v1 request.
+    # opentelemetry-api 1.45.2 fixes GHSA-mf5v-w3w3-f6cg and GHSA-xcq7-p3pf-p88h.
+    "opentelemetry-api>=1.45.2",
+    "opentelemetry-sdk>=1.45.2",
+    "opentelemetry-exporter-otlp>=1.45.2",
+    "opentelemetry-instrumentation-fastapi>=0.66b2",
 ]
 
 # Development dependencies
