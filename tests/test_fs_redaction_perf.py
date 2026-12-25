@@ -25,6 +25,7 @@ rewritten search against the regular expression it replaces, on seeded random te
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import random
 import re
@@ -48,7 +49,7 @@ from remembra.security.secrets import _UrlHeads, redact_secrets, url_password_sp
 # --- against the code as it was before the rewrite) ---------------------------------------------
 
 CAP = 50_000  # the largest text the API accepts
-# Seconds. The slowest case measures 0.1 s after the fix and 1.5 s to 28 s before it.
+# CPU seconds. The slowest case measures 0.1 s after the fix and 1.5 s to 28 s before it.
 BOUND = 1.5
 
 TOKEN = "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4zAb3dEf6h"
@@ -436,6 +437,26 @@ def _secrets(text: str) -> str:
 FUNCTIONS = {"pii": _pii, "secrets": _secrets, "crew": redact_text}
 
 
+def _timed(function, text: str) -> tuple[str, float]:
+    """What ``function(text)`` returns, and the CPU seconds this thread spent on it, collector off.
+
+    Two things that are not the search under test used to land in the wall time. A full garbage
+    collection walks every object the test process holds, which late in the whole suite can take
+    longer than the bound, and it starts after a number of allocations, so inside any case. And a
+    busy machine can leave the process waiting. A quadratic search spends its own CPU time, so it
+    still fails the bound.
+    """
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        started = time.thread_time()
+        out = function(text)
+        return out, time.thread_time() - started
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
@@ -446,9 +467,7 @@ def test_worst_case_at_the_size_cap_is_fast_and_unchanged(name):
     text = build()
     assert len(text) == CAP
 
-    started = time.perf_counter()
-    out = FUNCTIONS[function](text)
-    elapsed = time.perf_counter() - started
+    out, elapsed = _timed(FUNCTIONS[function], text)
 
     assert elapsed < BOUND, f"{function} took {elapsed:.2f}s on {name}"
     assert _digest(out) == EXPECTED["large"][name]
@@ -471,9 +490,8 @@ def test_pii_hashing_is_unchanged():
 def test_scrub_is_the_same_redaction(monkeypatch):
     monkeypatch.setattr(secrets, "redaction_enabled", lambda: True)
     text = LARGE["dot_joined_tokens"][1]()
-    started = time.perf_counter()
-    out = secrets.scrub(text)
-    assert time.perf_counter() - started < BOUND
+    out, elapsed = _timed(secrets.scrub, text)
+    assert elapsed < BOUND
     assert _digest(out) == EXPECTED["large"]["dot_joined_tokens"]
 
 
@@ -484,12 +502,7 @@ def test_time_grows_with_the_text_not_its_square():
         text = build()
 
         def best(value, run=FUNCTIONS[function]):
-            times = []
-            for _ in range(3):
-                started = time.perf_counter()
-                run(value)
-                times.append(time.perf_counter() - started)
-            return min(times)
+            return min(_timed(run, value)[1] for _ in range(3))
 
         small, large = best(text), best(text * 4)
         assert large < BOUND, f"{function} took {large:.2f}s on four times {name}"
