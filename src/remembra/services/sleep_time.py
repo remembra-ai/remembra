@@ -95,6 +95,85 @@ def _name_key(name: Any) -> str:
     return " ".join(str(name or "").casefold().split())
 
 
+# ``"aliases_unverified": true`` in an entity's ``attributes`` JSON: some of its
+# aliases came from a damaged value and may belong to someone else, so they stay
+# out of merges although the list is valid JSON now. Set by a merge that rewrites
+# such a value and by scripts/maintenance/repair_entity_aliases.py; a merge
+# carries it to the kept entity. Stored data depends on this name.
+UNVERIFIED_ALIASES = "aliases_unverified"
+
+
+def _json_object(raw: Any) -> dict[str, Any]:
+    """An ``entities.attributes`` value as a dict (empty when unreadable)."""
+    try:
+        value = json.loads(raw) if raw else {}
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _aliases_trusted(raw: Any, attributes: Any) -> bool:
+    """Whether an alias list may justify a merge: a plain JSON array of names, never damaged.
+
+    The damaged shapes were written by merges that joined different entities
+    ("Sam" into "Sam Altman"), so their names may belong to someone else.
+    """
+    if _json_object(attributes).get(UNVERIFIED_ALIASES):
+        return False
+    if raw is None or not str(raw).strip():
+        return True
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return False
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _merge_groups(entities: list[dict[str, Any]]) -> dict[str, tuple[Any, ...]]:
+    """Entity id -> group; entities in one group are the same one. Row order plays no part.
+
+    Entities with an equal name (same type and project) are one claimant. A
+    claimant joins the one that lists its name as an alias, if the name is
+    claimed by exactly those two: "John" listed by both "John Smith" and "John
+    Doe" identifies neither. Nor may a claimant link two others: if "John Smith"
+    lists "John" and "John" lists "John Doe", nothing says which one "John" is.
+    A damaged alias list counts as a claim too, so it can prevent a merge, but
+    never cause one. An entity with a blank name stays alone.
+    """
+    group: dict[str, tuple[Any, ...]] = {}
+    for entity in entities:
+        scope, key = (entity["type"], entity["project_id"]), _name_key(entity["name"])
+        group[entity["id"]] = (*scope, key) if key else (*scope, "", entity["id"])
+
+    # Between groups: who lists whose name, and whether a trusted list does.
+    listed_by: dict[tuple[Any, ...], set[tuple[Any, ...]]] = {}
+    lists: dict[tuple[Any, ...], set[tuple[Any, ...]]] = {}
+    trusted: set[tuple[tuple[Any, ...], tuple[Any, ...]]] = set()
+    names = set(group.values())
+    for entity in entities:
+        holder = group[entity["id"]]
+        for alias in entity["aliases"]:
+            named = (entity["type"], entity["project_id"], _name_key(alias))
+            if named == holder or named not in names:
+                continue
+            listed_by.setdefault(named, set()).add(holder)
+            lists.setdefault(holder, set()).add(named)
+            if entity["aliases_trusted"]:
+                trusted.add((named, holder))
+
+    def links_two_others(g: tuple[Any, ...]) -> bool:
+        above, below = listed_by.get(g, set()), lists.get(g, set())
+        return bool(above and below) and len(above | below) > 1
+
+    joins: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+    for named, holder in trusted:
+        # Two that list each other: one joining is enough.
+        if len(listed_by[named]) == 1 and joins.get(holder) != named:
+            if not links_two_others(named) and not links_two_others(holder):
+                joins[named] = holder
+    return {entity_id: joins.get(g, g) for entity_id, g in group.items()}
+
+
 # The only memory types the sleep-time pass may merge or delete: ordinary notes
 # and the facts pulled from them. Handoffs, checkpoints and status values (the
 # relay record), source records (a note's original text, which recall never
@@ -108,6 +187,8 @@ MUTABLE_SQL = (
 )
 # Most rows the decay cleanup deletes for one account in one run.
 DECAY_CLEANUP_BATCH = 100
+# Most memory ids, and most relationship ids, one "entities_merged" log line lists.
+MERGE_LOG_IDS = 100
 
 
 def is_mutable(memory_type: str | None, pinned: Any) -> bool:
@@ -463,10 +544,12 @@ class SleepTimeWorker:
         """
         Resolve entity aliases across different sessions.
 
-        Two entities match only on the same name, or a name that is one of the
-        other's aliases; see ``_entities_match``. A shorter name inside a longer
-        one ("Sam" and "Sam Altman") is not a match, and a relational mention
-        ("my wife") is not matched to a name here.
+        A merge deletes an entity and nothing undoes it, so two entities match
+        only on the same name (ignoring case and spacing), or a name that is an
+        alias of the other and of nothing else; see ``_merge_groups``. A shorter
+        name inside a longer one ("Sam" and "Sam Altman") is not a match, and a
+        relational mention ("my wife") is not matched to a name here. Matches are
+        decided from the state before the pass: a merge never adds one.
 
         Operation Circuit Breaker fix (March 19, 2026):
         - Added max merge attempts per pass (circuit breaker)
@@ -482,7 +565,7 @@ class SleepTimeWorker:
             # Get all entities for this user (merges stay within one project, below)
             cursor = await self.db.conn.execute(
                 """
-                SELECT id, canonical_name, aliases, type, project_id
+                SELECT id, canonical_name, aliases, type, project_id, attributes
                 FROM entities
                 WHERE user_id = ?
                 """,
@@ -500,13 +583,20 @@ class SleepTimeWorker:
                         "id": row[0],
                         "name": row[1],
                         "aliases": parse_entity_aliases(row[2]),
+                        "aliases_trusted": _aliases_trusted(row[2], row[5]),
                         "type": row[3],
                         "project_id": row[4],
                     }
                 )
 
-            # Find potential matches using EntityMatcher
-            for i, entity1 in enumerate(entities):
+            # The first entity of each group is kept and takes in the others.
+            groups = _merge_groups(entities)
+            kept: dict[tuple[Any, ...], dict[str, Any]] = {}
+            for entity in entities:
+                keep = kept.setdefault(groups[entity["id"]], entity)
+                if keep is entity:
+                    continue
+
                 # Circuit breaker: stop if too many errors
                 if error_count >= max_errors_per_pass:
                     log.warning(
@@ -526,27 +616,12 @@ class SleepTimeWorker:
                     )
                     break
 
-                for entity2 in entities[i + 1 :]:
-                    # Only match same type, and never across projects (TI-H1): a
-                    # merge would move one project's links onto the other's entity.
-                    if entity1["type"] != entity2["type"] or entity1["project_id"] != entity2["project_id"]:
-                        continue
-
-                    # Check if names are similar
-                    if await self._entities_match(entity1, entity2):
-                        try:
-                            await self._merge_entities(entity1["id"], entity2["id"])
-                            resolved_count += 1
-                        except Exception as merge_error:
-                            error_count += 1
-                            log.warning(
-                                "entity_merge_skipped",
-                                entity1=entity1["id"],
-                                entity2=entity2["id"],
-                                error=str(merge_error),
-                            )
-                            # Continue to next pair, don't fail the whole pass
-                            continue
+                # Logs its own failure or refusal; the pass goes on with the next one.
+                reason = "same_name" if _name_key(keep["name"]) == _name_key(entity["name"]) else "alias"
+                if await self._merge_entities(keep["id"], entity["id"], reason=reason):
+                    resolved_count += 1
+                else:
+                    error_count += 1
 
         except Exception as e:
             log.error(
@@ -558,30 +633,6 @@ class SleepTimeWorker:
             )
 
         return resolved_count
-
-    async def _entities_match(
-        self,
-        entity1: dict[str, Any],
-        entity2: dict[str, Any],
-    ) -> bool:
-        """Whether two entities are the same one, on evidence that a merge can rest on.
-
-        A merge deletes one entity and moves its memory links and relationships
-        onto the other, and nothing undoes it. So the only matches are an equal
-        name (ignoring case and spacing) or a name that is listed among the
-        other's aliases. A name that merely contains the other is not a match:
-        "Sam" is inside both "Samantha Reed" and "Sam Altman", and "Go" is inside
-        "Google".
-        """
-        name1 = _name_key(entity1["name"])
-        name2 = _name_key(entity2["name"])
-        if not name1 or not name2:
-            return False
-        if name1 == name2:
-            return True
-        aliases1 = {_name_key(a) for a in entity1.get("aliases", [])}
-        aliases2 = {_name_key(a) for a in entity2.get("aliases", [])}
-        return name1 in aliases2 or name2 in aliases1
 
     async def _importance_rescore_pass(self, user_id: str) -> int:
         """
@@ -727,9 +778,9 @@ class SleepTimeWorker:
             log.error("merge_memories_failed", keep=keep_id, delete=delete_id, error=str(e))
             return False
 
-    async def _merge_entities(self, keep_id: str, delete_id: str) -> None:
+    async def _merge_entities(self, keep_id: str, delete_id: str, *, reason: str = "") -> bool:
         """
-        Merge two entities, keeping one and deleting the other.
+        Merge two entities, keeping one and deleting the other. False if refused or failed.
 
         CRITICAL: Must update ALL foreign key references before delete:
         1. memory_entities.entity_id
@@ -759,17 +810,17 @@ class SleepTimeWorker:
                 scopes, found = (row[0], row[1]) if row else (0, 0)
                 if found != 2 or scopes != 1:
                     log.warning("entity_merge_skipped_scope", keep=keep_id, delete=delete_id, found=found)
-                    return
+                    return False
 
                 # 1. The kept entity takes the deleted one's name and aliases. The
                 # column is a JSON array and is written back as one.
                 cursor = await self.db.conn.execute(
-                    "SELECT id, canonical_name, aliases FROM entities WHERE id IN (?, ?)",
+                    "SELECT id, canonical_name, aliases, attributes FROM entities WHERE id IN (?, ?)",
                     (keep_id, delete_id),
                 )
-                found_rows = {r[0]: (r[1], r[2]) for r in await cursor.fetchall()}
-                keep_name, keep_aliases = found_rows[keep_id]
-                delete_name, delete_aliases = found_rows[delete_id]
+                found_rows = {r[0]: (r[1], r[2], r[3]) for r in await cursor.fetchall()}
+                keep_name, keep_aliases, keep_attributes = found_rows[keep_id]
+                delete_name, delete_aliases, delete_attributes = found_rows[delete_id]
                 merged = parse_entity_aliases(
                     [parse_entity_aliases(keep_aliases), delete_name, parse_entity_aliases(delete_aliases)]
                 )
@@ -778,6 +829,19 @@ class SleepTimeWorker:
                     "UPDATE entities SET aliases = ? WHERE id = ?",
                     (json.dumps(merged), keep_id),
                 )
+                if not (_aliases_trusted(keep_aliases, keep_attributes) and _aliases_trusted(delete_aliases, delete_attributes)):
+                    await self.db.conn.execute(
+                        "UPDATE entities SET attributes = ? WHERE id = ?",
+                        (json.dumps({**_json_object(keep_attributes), UNVERIFIED_ALIASES: True}), keep_id),
+                    )
+
+                # What is about to move, for the log line below: ids only.
+                cursor = await self.db.conn.execute("SELECT memory_id FROM memory_entities WHERE entity_id = ?", (delete_id,))
+                memory_ids = [r[0] for r in await cursor.fetchall()]
+                cursor = await self.db.conn.execute(
+                    "SELECT id FROM relationships WHERE from_entity_id = ? OR to_entity_id = ?", (delete_id, delete_id)
+                )
+                relationship_ids = [r[0] for r in await cursor.fetchall()]
 
                 # 2. Update memory_entities references (skip links the kept
                 # entity already has — (memory_id, entity_id) is the PK)
@@ -848,7 +912,13 @@ class SleepTimeWorker:
                 "entities_merged",
                 keep=keep_id,
                 delete=delete_id,
+                reason=reason,
+                memories=len(memory_ids),
+                relationships=len(relationship_ids),
+                memory_ids=memory_ids[:MERGE_LOG_IDS],
+                relationship_ids=relationship_ids[:MERGE_LOG_IDS],
             )
+            return True
 
         except Exception as e:
             # The transaction already rolled back just this merge.
@@ -859,6 +929,7 @@ class SleepTimeWorker:
                 error=str(e),
                 error_type=type(e).__name__,
             )
+            return False
 
     async def _delete_memory(self, memory_id: str, user_id: str) -> bool:
         """Delete one of the user's ordinary notes the way a user's delete does.

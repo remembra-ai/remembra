@@ -110,18 +110,18 @@ async def test_resolution_pass_still_merges_within_a_project(tmp_path) -> None:
 async def test_a_merge_never_lands_on_an_entity_an_earlier_merge_removed(tmp_path) -> None:
     async with secure_app(tmp_path, ROUTERS) as h:
         uid = await h.create_user("chain@example.com")
-        await _entity(h.db, "John Smith", "person", uid, "p1")
+        full = await _entity(h.db, "John Smith", "person", uid, "p1")
         # merged into John Smith first (same name)
         john = await _entity(h.db, "john smith", "person", uid, "p1", aliases=["Johnny"])
-        johnny = await _entity(h.db, "Johnny", "person", uid, "p1")  # then matches the removed entity's alias
+        johnny = await _entity(h.db, "Johnny", "person", uid, "p1")  # listed by the removed entity
         await _memory(h.db, "mem-johnny", uid, "p1", johnny)
 
         await _worker(h.db)._entity_resolution_pass(uid)
 
         assert await h.db.get_entity(john.id) is None
-        # Johnny was not merged into the deleted John: it and its memory link remain.
-        assert await h.db.get_entity(johnny.id) is not None
-        assert await _count(h.db, "SELECT COUNT(*) FROM memory_entities WHERE memory_id = 'mem-johnny'") == 1
+        # Johnny went to the kept entity, not into the deleted one, and its memory link went along.
+        assert await h.db.get_entity(johnny.id) is None
+        assert await _count(h.db, "SELECT COUNT(*) FROM memory_entities WHERE entity_id = ?", full.id) == 1
         assert await _count(h.db, "SELECT COUNT(*) FROM memory_entities WHERE entity_id NOT IN (SELECT id FROM entities)") == 0
 
 
