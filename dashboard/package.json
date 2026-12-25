@@ -39,10 +39,9 @@
     "typescript": "~5.9.3",
     "typescript-eslint": "^8.48.0",
     "vite": "^7.3.8",
-    "vitest": "^3.2.7"
+    "vitest": "^4.1.12"
   },
   "overrides": {
-    "nice-color-palettes": "4.0.0",
-    "tinypool": "2.1.2"
+    "nice-color-palettes": "4.0.0"
   }
 }
