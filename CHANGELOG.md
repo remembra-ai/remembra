@@ -5,6 +5,16 @@ All notable changes to Remembra will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `RemembraMemory` (`remembra.integrations.crewai`): Remembra as the memory of a crew, agent or flow
+  on CrewAI 1.15 and later. CrewAI removed the short-term, long-term and entity memory classes that
+  `RemembraStorage` plugs into; `RemembraStorage` stays for older CrewAI releases.
+
+### Fixed
+- The CrewAI guide told readers to import memory classes that current CrewAI no longer has.
+
 ## [0.17.8] - 2026-11-11
 
 ### Fixed

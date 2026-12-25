@@ -57,7 +57,7 @@ from remembra.extraction.extractor import ExtractionOutcome  # noqa: E402
 
 
 class OneFactExtractor:
-    async def extract(self, content: str) -> list[str]:
+    async def extract(self, content: str, reference_date: Any = None) -> list[str]:
         return [content]
 
     async def extract_detailed(self, content: str, reference_date: Any = None) -> ExtractionOutcome:

@@ -1,26 +1,19 @@
 """
 CrewAI integration for Remembra.
 
-Provides RemembraStorage that implements CrewAI's storage interface,
-enabling Remembra as the memory backend for CrewAI agents.
+``RemembraMemory`` is the memory of a crew, agent or flow on current CrewAI
+(1.15 and later):
 
-Usage:
-    from crewai import Crew, Agent, Task
-    from remembra.integrations.crewai import RemembraStorage
+    from crewai import Crew
+    from remembra.integrations.crewai import RemembraMemory
 
-    storage = RemembraStorage(
-        base_url="http://localhost:8787",
-        user_id="crew_user",
-    )
+    memory = RemembraMemory(base_url="http://localhost:8787", root_scope="/crew/research")
+    crew = Crew(agents=[...], tasks=[...], memory=memory)
 
-    crew = Crew(
-        agents=[...],
-        tasks=[...],
-        memory=True,
-        short_term_memory=ShortTermMemory(storage=storage),
-        long_term_memory=LongTermMemory(storage=storage),
-        entity_memory=EntityMemory(storage=storage),
-    )
+``RemembraStorage`` is for older CrewAI releases, which had separate
+short-term, long-term and entity memory classes (``crewai.memory.ShortTermMemory``
+and so on). CrewAI has since removed those classes. Used on its own, without
+CrewAI, ``RemembraStorage`` works with any version.
 
 Requires: pip install remembra crewai
 """
@@ -30,9 +23,28 @@ from __future__ import annotations
 import contextlib
 import json
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from remembra.client.memory import Memory, MemoryError
+
+if TYPE_CHECKING:
+    from remembra.integrations.crewai_memory import RemembraMemory
+
+__all__ = ["RemembraMemory", "RemembraStorage"]
+
+
+def __getattr__(name: str) -> Any:
+    """Load ``RemembraMemory`` on first use: it needs CrewAI installed, ``RemembraStorage`` does not."""
+    if name != "RemembraMemory":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    try:
+        from remembra.integrations.crewai_memory import RemembraMemory
+    except ImportError as e:
+        raise ImportError(
+            "RemembraMemory needs CrewAI 1.15 or later: pip install -U crewai. Older CrewAI versions use RemembraStorage."
+        ) from e
+    return RemembraMemory
+
 
 # Metadata keys the Remembra server reserves for its own computed values and
 # drops from client writes. CrewAI's values under these names (a long-term
@@ -42,11 +54,11 @@ _SERVER_RESERVED = ("health", "quality", "confidence")
 
 
 class RemembraStorage:
-    """CrewAI-compatible storage backend powered by Remembra.
+    """Storage for the memory classes of older CrewAI releases, powered by Remembra.
 
-    Implements the storage interface expected by CrewAI's Memory classes
-    (ShortTermMemory, LongTermMemory, EntityMemory). All data is stored
-    in Remembra with full entity resolution and hybrid search.
+    Implements the storage interface of ShortTermMemory, LongTermMemory and
+    EntityMemory. Current CrewAI has none of these: use ``RemembraMemory``.
+    All data is stored in Remembra, with hybrid search.
 
     Args:
         base_url: Remembra server URL.
