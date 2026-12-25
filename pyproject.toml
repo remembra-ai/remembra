@@ -247,6 +247,7 @@ module = [
     "aiosmtplib.*",
     "anthropic.*",
     "opentelemetry.*",
+    "crewai.*",
 ]
 ignore_missing_imports = true
 
