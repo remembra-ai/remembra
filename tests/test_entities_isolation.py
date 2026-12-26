@@ -95,10 +95,10 @@ async def test_resolution_pass_never_merges_across_projects(tmp_path) -> None:
 async def test_resolution_pass_still_merges_within_a_project(tmp_path) -> None:
     async with secure_app(tmp_path, ROUTERS) as h:
         uid = await h.create_user("b@example.com")
-        # A merge needs the same name or a listed alias; a name inside another is not one.
+        # A merge needs the same name; an alias is not one.
         full = await _entity(h.db, "John Smith", "person", uid, "p1", aliases=["Johnny"])
-        short = await _entity(h.db, "Johnny", "person", uid, "p1")
-        other = await _entity(h.db, "Johnny", "person", uid, "p2")
+        short = await _entity(h.db, "john smith", "person", uid, "p1")
+        other = await _entity(h.db, "John Smith", "person", uid, "p2")
 
         assert await _worker(h.db)._entity_resolution_pass(uid) == 1
 
@@ -113,13 +113,13 @@ async def test_a_merge_never_lands_on_an_entity_an_earlier_merge_removed(tmp_pat
         full = await _entity(h.db, "John Smith", "person", uid, "p1")
         # merged into John Smith first (same name)
         john = await _entity(h.db, "john smith", "person", uid, "p1", aliases=["Johnny"])
-        johnny = await _entity(h.db, "Johnny", "person", uid, "p1")  # listed by the removed entity
+        johnny = await _entity(h.db, "JOHN SMITH", "person", uid, "p1")  # a third one
         await _memory(h.db, "mem-johnny", uid, "p1", johnny)
 
         await _worker(h.db)._entity_resolution_pass(uid)
 
         assert await h.db.get_entity(john.id) is None
-        # Johnny went to the kept entity, not into the deleted one, and its memory link went along.
+        # The third one went to the kept entity, not into the deleted one, and its memory link went along.
         assert await h.db.get_entity(johnny.id) is None
         assert await _count(h.db, "SELECT COUNT(*) FROM memory_entities WHERE entity_id = ?", full.id) == 1
         assert await _count(h.db, "SELECT COUNT(*) FROM memory_entities WHERE entity_id NOT IN (SELECT id FROM entities)") == 0

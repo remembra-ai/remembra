@@ -96,8 +96,8 @@ def _name_key(name: Any) -> str:
 
 
 # ``"aliases_unverified": true`` in an entity's ``attributes`` JSON: some of its
-# aliases came from a damaged value and may belong to someone else, so they stay
-# out of merges although the list is valid JSON now. Set by a merge that rewrites
+# aliases came from a damaged value and may belong to someone else, although the
+# list is valid JSON now. Set by a merge that rewrites
 # such a value and by scripts/maintenance/repair_entity_aliases.py; a merge
 # carries it to the kept entity. Stored data depends on this name.
 UNVERIFIED_ALIASES = "aliases_unverified"
@@ -113,7 +113,7 @@ def _json_object(raw: Any) -> dict[str, Any]:
 
 
 def _aliases_trusted(raw: Any, attributes: Any) -> bool:
-    """Whether an alias list may justify a merge: a plain JSON array of names, never damaged.
+    """Whether an alias list is a plain JSON array of names that was never damaged.
 
     The damaged shapes were written by merges that joined different entities
     ("Sam" into "Sam Altman"), so their names may belong to someone else.
@@ -132,46 +132,16 @@ def _aliases_trusted(raw: Any, attributes: Any) -> bool:
 def _merge_groups(entities: list[dict[str, Any]]) -> dict[str, tuple[Any, ...]]:
     """Entity id -> group; entities in one group are the same one. Row order plays no part.
 
-    Entities with an equal name (same type and project) are one claimant. A
-    claimant joins the one that lists its name as an alias, if the name is
-    claimed by exactly those two: "John" listed by both "John Smith" and "John
-    Doe" identifies neither. Nor may a claimant link two others: if "John Smith"
-    lists "John" and "John" lists "John Doe", nothing says which one "John" is.
-    A damaged alias list counts as a claim too, so it can prevent a merge, but
-    never cause one. An entity with a blank name stays alone.
+    Only an equal name (same type and project) puts two entities in one group.
+    Aliases never do: most are written by the extraction model, and a correct
+    looking list can still name something else ("$54.99" listing "$59.99", "PR
+    #50" listing "PR #37"). An entity with a blank name stays alone.
     """
     group: dict[str, tuple[Any, ...]] = {}
     for entity in entities:
         scope, key = (entity["type"], entity["project_id"]), _name_key(entity["name"])
         group[entity["id"]] = (*scope, key) if key else (*scope, "", entity["id"])
-
-    # Between groups: who lists whose name, and whether a trusted list does.
-    listed_by: dict[tuple[Any, ...], set[tuple[Any, ...]]] = {}
-    lists: dict[tuple[Any, ...], set[tuple[Any, ...]]] = {}
-    trusted: set[tuple[tuple[Any, ...], tuple[Any, ...]]] = set()
-    names = set(group.values())
-    for entity in entities:
-        holder = group[entity["id"]]
-        for alias in entity["aliases"]:
-            named = (entity["type"], entity["project_id"], _name_key(alias))
-            if named == holder or named not in names:
-                continue
-            listed_by.setdefault(named, set()).add(holder)
-            lists.setdefault(holder, set()).add(named)
-            if entity["aliases_trusted"]:
-                trusted.add((named, holder))
-
-    def links_two_others(g: tuple[Any, ...]) -> bool:
-        above, below = listed_by.get(g, set()), lists.get(g, set())
-        return bool(above and below) and len(above | below) > 1
-
-    joins: dict[tuple[Any, ...], tuple[Any, ...]] = {}
-    for named, holder in trusted:
-        # Two that list each other: one joining is enough.
-        if len(listed_by[named]) == 1 and joins.get(holder) != named:
-            if not links_two_others(named) and not links_two_others(holder):
-                joins[named] = holder
-    return {entity_id: joins.get(g, g) for entity_id, g in group.items()}
+    return group
 
 
 # The only memory types the sleep-time pass may merge or delete: ordinary notes
@@ -202,7 +172,7 @@ class SleepTimeWorker:
 
     Runs consolidation passes to:
     1. Find and merge duplicate memories across sessions
-    2. Merge entities with the same name, an alias or one name inside the other ("John" and "John Smith")
+    2. Merge entities with the same name (ignoring case and spacing)
     3. Discover new entity relationships from patterns
     4. Re-score importance based on actual access patterns
     5. Delete old notes nobody recalled, only when decay cleanup is switched on
@@ -542,14 +512,13 @@ class SleepTimeWorker:
 
     async def _entity_resolution_pass(self, user_id: str) -> int:
         """
-        Resolve entity aliases across different sessions.
+        Merge entities that were stored more than once under the same name.
 
         A merge deletes an entity and nothing undoes it, so two entities match
-        only on the same name (ignoring case and spacing), or a name that is an
-        alias of the other and of nothing else; see ``_merge_groups``. A shorter
-        name inside a longer one ("Sam" and "Sam Altman") is not a match, and a
-        relational mention ("my wife") is not matched to a name here. Matches are
-        decided from the state before the pass: a merge never adds one.
+        only on the same name (ignoring case and spacing); see ``_merge_groups``.
+        An alias is not a match, a shorter name inside a longer one ("Sam" and
+        "Sam Altman") is not a match, and a relational mention ("my wife") is not
+        matched to a name here.
 
         Operation Circuit Breaker fix (March 19, 2026):
         - Added max merge attempts per pass (circuit breaker)
@@ -565,7 +534,7 @@ class SleepTimeWorker:
             # Get all entities for this user (merges stay within one project, below)
             cursor = await self.db.conn.execute(
                 """
-                SELECT id, canonical_name, aliases, type, project_id, attributes
+                SELECT id, canonical_name, type, project_id
                 FROM entities
                 WHERE user_id = ?
                 """,
@@ -582,10 +551,8 @@ class SleepTimeWorker:
                     {
                         "id": row[0],
                         "name": row[1],
-                        "aliases": parse_entity_aliases(row[2]),
-                        "aliases_trusted": _aliases_trusted(row[2], row[5]),
-                        "type": row[3],
-                        "project_id": row[4],
+                        "type": row[2],
+                        "project_id": row[3],
                     }
                 )
 
@@ -617,8 +584,7 @@ class SleepTimeWorker:
                     break
 
                 # Logs its own failure or refusal; the pass goes on with the next one.
-                reason = "same_name" if _name_key(keep["name"]) == _name_key(entity["name"]) else "alias"
-                if await self._merge_entities(keep["id"], entity["id"], reason=reason):
+                if await self._merge_entities(keep["id"], entity["id"], reason="same_name"):
                     resolved_count += 1
                 else:
                     error_count += 1
