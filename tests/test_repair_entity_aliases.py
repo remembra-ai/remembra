@@ -308,7 +308,7 @@ async def test_the_sleep_time_pass_never_merges_on_repaired_aliases(db_path: str
         )
     conn.close()
     assert _run(db_path, "--ids", "glued", "--apply")["written"] == 1
-    if mark_removed:  # control: without the mark this same row does cause a merge
+    if mark_removed:  # an alias is no reason to merge, with or without the mark
         _set_attributes(db_path, "glued", None)
-    assert await _sleep_time_pass(db_path) == (1 if mark_removed else 0)
-    assert len({"glued", "sammy"} & set(_aliases(db_path))) == (1 if mark_removed else 2)
+    assert await _sleep_time_pass(db_path) == 0
+    assert {"glued", "sammy"} <= set(_aliases(db_path))

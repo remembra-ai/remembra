@@ -8,6 +8,10 @@ undoes it. The merge also joined the two JSON alias arrays with a comma
 (``["Sammy"],["Ms. Reed"]``), which is not JSON, so the server read the kept
 entity's aliases as empty from then on.
 
+At 4c2d30ec it also merged on an alias. Most aliases come from the extraction
+model, and in the first live run at least 15 of 73 such merges were wrong ("$54.99"
+listed "$59.99"). Now only an equal name merges.
+
 Everything here runs the real worker on the real Database (SQLite on disk).
 """
 
@@ -82,15 +86,15 @@ async def test_a_name_inside_another_name_is_not_merged(db: Database) -> None:
     assert set(await _names(db)) == {"Sam", "Samantha Reed", "Sam Altman", "Go", "Google"}
 
 
-async def test_same_name_and_alias_matches_still_merge_and_links_move(db: Database) -> None:
+async def test_same_name_still_merges_and_links_move(db: Database) -> None:
     keep = await _entity(db, "Samantha Reed", ["Sammy"])
     same_name = await _entity(db, "samantha  reed", ["Ms. Reed"])
-    by_alias = await _entity(db, "Sammy", ["S. Reed"])
+    again = await _entity(db, "SAMANTHA REED", ["S. Reed"])
     await _entity(db, "Sam Altman")
     await _memory(db, "mem-1")
     await _memory(db, "mem-2")
     await db.link_memory_to_entity("mem-1", same_name)
-    await db.link_memory_to_entity("mem-2", by_alias)
+    await db.link_memory_to_entity("mem-2", again)
 
     merged = await _worker(db)._entity_resolution_pass(USER)
 
@@ -191,18 +195,25 @@ async def test_one_entity_does_not_link_two_others(db: Database, order: tuple[in
         assert await _worker(db)._entity_resolution_pass(USER) == 0
 
 
-@pytest.mark.parametrize("order", list(permutations(range(3))), ids=str)
-async def test_a_nickname_only_one_person_has_still_merges(db: Database, order: tuple[int, ...]) -> None:
-    """The same nickname in another type or project does not make it ambiguous."""
-    rows: list[tuple[str, list[str]]] = [("John Smith", ["John"]), ("John", []), ("Mary Major", ["Mary"])]
-    await _entity(db, "John Deere", ["John"], kind="company")
-    await _entity(db, "John Doe", ["John"], project="p2")
-    for i in order:
-        await _entity(db, *rows[i])
+@pytest.mark.parametrize(
+    ("listed", "by", "kind"),
+    [
+        ("John", "John Smith", "person"),
+        ("$59.99", "$54.99", "money"),
+        ("April 1, 2025", "April 1, 2024", "date"),
+        ("PR #37", "PR #50", "product"),
+        ("Bank of Jamaica", "BOJ", "org"),  # right, but nothing in the data tells it from the others
+    ],
+)
+@pytest.mark.parametrize("listed_first", [True, False])
+async def test_an_alias_alone_never_merges(db: Database, listed: str, by: str, kind: str, listed_first: bool) -> None:
+    rows: list[tuple[str, list[str]]] = [(listed, []), (by, [listed])]
+    for name, aliases in rows if listed_first else rows[::-1]:
+        await _entity(db, name, aliases, kind=kind)
 
-    assert await _worker(db)._entity_resolution_pass(USER) == 1
-    names = await _names(db)
-    assert len(names) == 4 and {"John Deere", "John Doe", "Mary Major"} < set(names)
+    for _ in range(2):
+        assert await _worker(db)._entity_resolution_pass(USER) == 0
+    assert set(await _names(db)) == {listed, by}
 
 
 @pytest.mark.parametrize("raw", ['["Sammy"],["S. Reed"],[]', "Sammy, S. Reed", '"Sammy"', '[["Sammy"]]'])
@@ -234,7 +245,7 @@ async def test_rewriting_damaged_aliases_does_not_make_them_evidence(db: Databas
 
 async def test_the_merge_log_line_has_ids_and_no_names(db: Database) -> None:
     keep = await _entity(db, "Samantha Reed", ["Sammy"])
-    gone = await _entity(db, "Sammy")
+    gone = await _entity(db, "samantha reed")
     await _memory(db, "mem-1")
     await db.link_memory_to_entity("mem-1", gone)
 
@@ -242,13 +253,18 @@ async def test_the_merge_log_line_has_ids_and_no_names(db: Database) -> None:
         assert await _worker(db)._entity_resolution_pass(USER) == 1
 
     line = next(entry for entry in logs if entry["event"] == "entities_merged")
-    assert (line["keep"], line["delete"], line["reason"], line["memory_ids"]) == (keep, gone, "alias", ["mem-1"])
-    assert "Sam" not in str(logs) and "Reed" not in str(logs)
+    assert (line["keep"], line["delete"], line["reason"], line["memory_ids"]) == (keep, gone, "same_name", ["mem-1"])
+    assert "sam" not in str(logs).casefold().replace("same_name", "") and "reed" not in str(logs).casefold()
 
 
 @pytest.mark.parametrize("order", list(permutations(range(4))), ids=str)
 async def test_one_pass_finishes_whatever_the_row_order(db: Database, order: tuple[int, ...]) -> None:
-    rows: list[tuple[str, list[str]]] = [("John Smith", ["John", "JS"]), ("john smith", ["John"]), ("John", []), ("JS", [])]
+    rows: list[tuple[str, list[str]]] = [
+        ("John Smith", ["John", "JS"]),
+        ("john smith", ["John"]),
+        ("JOHN SMITH", []),
+        ("John  Smith", []),
+    ]
     for i in order:
         await _entity(db, *rows[i])
 
@@ -276,4 +292,4 @@ async def test_the_unverified_mark_moves_to_the_kept_entity_and_stays(db: Databa
     assert kept is not None
     assert kept.attributes == {"description": "x"} | ({"aliases_unverified": True} if any(marked) else {})
     await _entity(db, "Sammy")
-    assert await _worker(db)._entity_resolution_pass(USER) == (0 if any(marked) else 1)
+    assert await _worker(db)._entity_resolution_pass(USER) == 0

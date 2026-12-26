@@ -11,21 +11,21 @@ back 24 hours), up to 100 accounts. For each one it runs these passes in order:
    store for near-duplicates, but that call fails, so it merges nothing. Until it is fixed, each run still
    sends the text of those notes to your embedding provider. With cloud metering on (Remembra Cloud) this pass
    is charged to smart credits and skipped for an account with none left.
-2. **Entity alias resolution.** Merges two entities of the same type in the same project when their names are
-   equal (ignoring case and spacing), or when one's name is an alias of the other and no third entity uses
-   that name or alias. If "John Smith" and "John Doe" both list "John", none of them are merged. If "John
-   Smith" lists "John" and "John" lists "John Doe", none are merged either. A name that only contains the
-   other ("Sam" and "Sam Altman") is not a match. Matches are decided before the first merge of a run.
-   Links, relationships and aliases move to the kept entity; duplicate relationships are closed, not deleted.
+2. **Entity merge.** Merges two entities of the same type in the same project when their names are equal
+   (ignoring case and spacing). Links, relationships and aliases move to the kept entity; duplicate
+   relationships are closed, not deleted.
+   - An alias is never a reason to merge, and neither is a name that only contains the other ("Sam" and "Sam
+     Altman"). Most aliases are written by the extraction model and can name something else, so "BOJ" and
+     "Bank of Jamaica" stay two entities even when one lists the other.
    - Two people with exactly the same name in one project are merged: nothing in the name tells them apart.
      Use fuller names, or separate projects.
-   - Earlier versions could join different people and damage their alias list. Aliases read from a damaged
-     list are kept but never cause a merge. When such a list is rewritten, by an equal-name merge or by
-     `scripts/maintenance/repair_entity_aliases.py`, the entity gets `"aliases_unverified": true` in its
-     attributes, and its aliases stay out of later merges.
-   - A merge cannot be undone. Each one logs `entities_merged` with the two entity ids, the reason
-     (`same_name` or `alias`) and up to 100 ids each of the memories and relationships it moved. Names are not
-     logged. To get an entity back, restore a database backup.
+   - Earlier versions also merged on aliases or on part of a name, and could join different entities and damage
+     their alias list. `scripts/maintenance/repair_entity_aliases.py` rewrites a damaged list. An entity whose
+     list was damaged gets `"aliases_unverified": true` in its attributes when the list is rewritten.
+   - The server cannot undo a merge. Each one logs `entities_merged` with the two entity ids, the reason
+     (`same_name`) and up to 100 ids each of the memories and relationships it moved. Names are not logged.
+     With those log lines and a database backup from before the merge,
+     `scripts/maintenance/undo_entity_merges.py` splits chosen entities again and keeps everything stored since.
 3. **Importance rescoring.** For each memory a search has returned, adds 0.05 per return (at most 0.3) to its
    stored importance, up to 1.0. This happens on every run.
 4. **Decay cleanup.** Off by default: it deletes nothing unless you turn it on (below).

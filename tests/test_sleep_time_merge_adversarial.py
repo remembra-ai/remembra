@@ -210,15 +210,19 @@ CASES: dict[str, tuple[list[Row], list[set[int]]]] = {
     # Merges
     "equal name, other case": ([Row("Samantha Reed", ("Sammy",)), Row("SAMANTHA REED", ("Ms. Reed",))], [{0, 1}]),
     "three equal names": ([Row("Acme"), Row("ACME", ("Acme Inc",)), Row("acme", ("Acme Co",))], [{0, 1, 2}]),
-    "one listed alias": ([Row("Samantha Reed", ("Sammy",)), Row("Sammy", ("S. Reed",)), Row("Sam Altman")], [{0, 1}]),
-    "alias in another case": ([Row("Samantha Reed", ("SAMMY",)), Row("sammy")], [{0, 1}]),
-    "swapped aliases": ([Row("Robert", ("Bob",)), Row("Bob", ("Robert",))], [{0, 1}]),
     "sharp s": ([Row("Straße"), Row("STRASSE")], [{0, 1}]),
     "accents, other case": ([Row("Élodie Brûlé"), Row("ÉLODIE BRÛLÉ", ("Lolo 🌺",))], [{0, 1}]),
     "Greek final sigma": ([Row("Σίσυφος", ("Σ",)), Row("ΣΊΣΥΦΟΣ")], [{0, 1}]),
-    "Japanese alias": ([Row("山田太郎", ("タロウ",)), Row("タロウ")], [{0, 1}]),
-    "alias holding JSON punctuation": ([Row('Bo "The, Man" [x]', ("Bo\\",)), Row("Bo\\", ('],["Al"',))], [{0, 1}]),
-    # Never merges
+    "alias holding JSON punctuation": ([Row('Bo "The, Man" [x]', ("Bo\\",)), Row('bo "the, man" [X]', ('],["Al"',))], [{0, 1}]),
+    # Never merges: an alias, however clean the list that holds it
+    "one listed alias": ([Row("Samantha Reed", ("Sammy",)), Row("Sammy", ("S. Reed",)), Row("Sam Altman")], []),
+    "alias in another case": ([Row("Samantha Reed", ("SAMMY",)), Row("sammy")], []),
+    "swapped aliases": ([Row("Robert", ("Bob",)), Row("Bob", ("Robert",))], []),
+    "Japanese alias": ([Row("山田太郎", ("タロウ",)), Row("タロウ")], []),
+    "another price": ([Row("$59.99", kind="money"), Row("$54.99", ("$59.99",), kind="money")], []),
+    "another year": ([Row("April 1, 2025", kind="date"), Row("April 1, 2024", ("April 1, 2025",), kind="date")], []),
+    "a range of numbers": ([Row("PR #37"), Row("PR #50", ("PR #36", "PR #37", "PR #38"))], []),
+    # Never merges: anything else
     "names inside names": ([Row("Sam"), Row("Samantha Reed"), Row("Sam Altman"), Row("Sam A")], []),
     "alias inside a name": ([Row("Google", ("Goog",)), Row("Go"), Row("Goo"), Row("Googler")], []),
     "one word of a comma alias": ([Row("Acme Holdings", ("Acme, Inc.",)), Row("Acme"), Row("Inc.")], []),
@@ -233,9 +237,9 @@ CASES: dict[str, tuple[list[Row], list[set[int]]]] = {
     "another project": ([Row("Acme"), Row("Acme", project="p2"), Row("Zed", ("Acme",), project="p3")], []),
     # Both at once
     "own name listed by two equal names": ([Row("Ann", ("Ann",)), Row("ann", ("ANN",)), Row("Bea")], [{0, 1}]),
-    "blank aliases around a merge": ([Row("Ann", ("", "Annie", " ")), Row("Annie", (" ", "Nan")), Row("Bea", ("",))], [{0, 1}]),
+    "blank aliases around a merge": ([Row("Ann", ("", "Annie", " ")), Row("ANN", (" ", "Nan")), Row("Bea", ("",))], [{0, 1}]),
     "projects merge separately": (
-        [Row("Ann", ("Annie",)), Row("Annie"), Row("Ann", ("Annie",), project="p2"), Row("Annie", project="p2")],
+        [Row("Ann", ("Annie",)), Row("ann"), Row("Ann", ("Annie",), project="p2"), Row("ANN", project="p2")],
         [{0, 1}, {2, 3}],
     ),
 }
@@ -247,8 +251,7 @@ async def test_groups_in_every_row_order(db: Database, case: str) -> None:
     await assert_groups(db, rows, expected)
 
 
-# The requirements do not say whether a chain is one entity or unclear. Either is
-# accepted, as long as it is the same in every row order and the next pass agrees.
+# Aliases that point at each other: only the equal names in them merge.
 LINKED: dict[str, list[Row]] = {
     "chain": [Row("A", ("B",)), Row("B", ("C",)), Row("C")],
     "chain of four": [Row("A", ("B",)), Row("B", ("C",)), Row("C", ("D",)), Row("D")],
@@ -263,10 +266,8 @@ LINKED: dict[str, list[Row]] = {
 @pytest.mark.parametrize("case", LINKED)
 async def test_linked_groups_end_the_same_in_every_row_order(db: Database, case: str) -> None:
     rows = LINKED[case]
-    limit = allowed(rows)
-    results = {frozenset(await settle(db, rows, order)) for order in itertools.permutations(range(len(rows)))}
-    assert len(results) == 1, "row order decided the result"
-    assert all(any(group <= most for most in limit) for group in results.pop())
+    for order in itertools.permutations(range(len(rows))):
+        assert await settle(db, rows, order) == expected_groups(rows)
 
 
 async def test_blank_names_are_not_an_equal_name(db: Database) -> None:
@@ -286,21 +287,10 @@ async def test_the_reported_count_is_the_number_of_entities_removed(db: Database
 # ---------------------------------------------------------------------------
 
 
-async def test_a_claimed_twice_name_is_not_used_after_its_holder_merged(db: Database) -> None:
-    # "Bob" is claimed by Robert and by Bobby, so Bobby never joins, even though
-    # Bob's own alias "Robert" is a good match and may merge those two.
-    rows = [Row("Robert", ("Bob",)), Row("Bob", ("Robert",)), Row("Bobby", ("Bob",))]
-    for order in itertools.permutations(range(3)):
-        for group in await settle(db, rows, order):
-            assert 2 not in group or len(group) == 1
-
-
-async def test_two_claimants_that_merge_do_not_make_their_shared_alias_usable(db: Database) -> None:
-    # "X" is claimed by A and by B. A lists B, so those two may merge; that must
-    # not leave a single claimant whose alias then takes X.
-    rows = [Row("A", ("B", "X")), Row("B", ("X",)), Row("X")]
-    for order in itertools.permutations(range(3)):
-        assert frozenset({2}) in await settle(db, rows, order)
+async def test_aliases_gathered_by_a_merge_do_not_cause_another(db: Database) -> None:
+    # The two Roberts merge and hold both aliases; Bob and Bobby still stay apart.
+    rows = [Row("Robert", ("Bob",)), Row("ROBERT", ("Bobby",)), Row("Bob"), Row("Bobby")]
+    await assert_groups(db, rows, [{0, 1}])
 
 
 # ---------------------------------------------------------------------------
@@ -343,18 +333,17 @@ async def test_equal_names_keep_every_name_from_a_damaged_row(db: Database) -> N
 
 
 async def test_another_user_or_project_is_never_touched_and_never_counts(db: Database) -> None:
-    mine = [Row("Samantha Reed", ("Sammy",)), Row("Sammy"), Row("Sam Altman", ("Sammy",), project="p2")]
+    mine = [Row("Samantha Reed", ("Sammy",)), Row("samantha reed"), Row("Samantha Reed", ("Sammy",), project="p2")]
     theirs = [Row("Samantha Reed"), Row("Zed", ("Sammy",)), Row("Sammy", ("Samantha Reed",))]
     await seed(db, "them", theirs, [2, 0, 1])
     before = await snapshot(db, "them")
-    # Their claim on "Sammy", and p2's, do not make p1's ambiguous.
     await assert_groups(db, mine, [{0, 1}])
     assert await snapshot(db, "them") == before
 
 
 async def test_shared_memories_and_edges_between_merged_entities(db: Database) -> None:
     now = utcnow().isoformat()
-    rows = [Row("Robert", ("Bob",)), Row("Bob"), Row("Acme", kind="company")]
+    rows = [Row("Robert", ("Bob",)), Row("ROBERT"), Row("Acme", kind="company")]
     for n, order in enumerate(itertools.permutations(range(3))):
         user = f"shared{n}"
         await seed(db, user, rows, order)
@@ -390,35 +379,15 @@ async def test_shared_memories_and_edges_between_merged_entities(db: Database) -
 # ---------------------------------------------------------------------------
 
 
-def allowed(rows: Sequence[Row]) -> Partition:
-    """The most that may merge, judged only on the rows as they were before the pass.
-
-    Equal names in one project and type are one claimant. A name joins the
-    claimant that lists it only when exactly one other claimant does.
-    """
-    group = {i: (r.project, r.kind, key(r.name)) for i, r in enumerate(rows)}
-    parent = {g: g for g in group.values()}
-
-    def find(g: tuple[str, str, str]) -> tuple[str, str, str]:
-        while parent[g] != g:
-            g = parent[g]
-        return g
-
-    for held in list(parent):
-        listing = {
-            group[i]
-            for i, r in enumerate(rows)
-            if r.raw is None and group[i][:2] == held[:2] and group[i] != held and held[2] in map(key, r.aliases)
-        }
-        if len(listing) == 1:
-            parent[find(held)] = find(listing.pop())
-    merged: dict[Any, set[int]] = {}
-    for i, g in group.items():
-        merged.setdefault(find(g), set()).add(i)
-    return {frozenset(m) for m in merged.values()}
+def expected_groups(rows: Sequence[Row]) -> Partition:
+    """Rows with an equal name in one project and type are one entity; nothing else is."""
+    groups: dict[tuple[str, str, str], set[int]] = {}
+    for i, r in enumerate(rows):
+        groups.setdefault((r.project, r.kind, key(r.name)), set()).add(i)
+    return {frozenset(g) for g in groups.values()}
 
 
-async def test_random_groups_never_merge_more_than_the_model_allows(db: Database) -> None:
+async def test_random_groups_merge_equal_names_and_nothing_else(db: Database) -> None:
     rng = random.Random(20261225)
     names = ["Al", "AL", "Bo", "bo", "Cy", "Di", "Éa", "éa"]
     merges = 0
@@ -432,21 +401,17 @@ async def test_random_groups_never_merge_more_than_the_model_allows(db: Database
                 rows.append(Row(name, aliases, project=project, raw=damaged(name, *aliases).raw))
             else:
                 rows.append(Row(name, aliases, project=project))
-        limit = allowed(rows)
-        seen: list[Partition] = []
         for _ in range(3):
             order = rng.sample(range(len(rows)), len(rows))
             got = await settle(db, rows, order)
-            assert all(any(g <= most for most in limit) for g in got), f"merged too much: {[rows[i] for i in order]}"
-            seen.append(got)
+            assert got == expected_groups(rows), f"order {[rows[i] for i in order]}"
             merges += len(rows) - len(got)
-        assert seen[0] == seen[1] == seen[2], f"row order decided the result: {rows}"
     assert merges > 100  # a pass that merges nothing would not test anything
 
 
 async def test_more_merges_than_one_pass_does_end_in_the_same_place(db: Database) -> None:
     # A pass may stop at a work limit; later passes finish it and still merge only real pairs.
-    rows = [r for n in range(120) for r in (Row(f"Name {n}", (f"Nick {n}",)), Row(f"Nick {n}"))]
+    rows = [r for n in range(120) for r in (Row(f"Name {n}", (f"Nick {n}",)), Row(f"NAME {n}"))]
     order = random.Random(7).sample(range(len(rows)), len(rows))
     await seed(db, "many", rows, order)
     before = await snapshot(db, "many")
